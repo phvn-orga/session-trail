@@ -1,0 +1,21 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  check:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+      # Latest Claude Code: the mod is checked against the engine installs run.
+      - run: npx -y @anthropic-ai/claude-code plugin validate plugin
+      - run: npx -y @anthropic-ai/claude-code plugin test plugin
