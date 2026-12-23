@@ -12,7 +12,7 @@ One entry per git worktree, or per folder outside git. Each entry holds:
 - when the session first came there and when it last did;
 - whether the session's directory is there now (true for at most one entry).
 
-Entries are listed most recent first, at most 500. Past that, the one least recently worked in leaves, never the active one.
+Entries are listed most recent first, at most 500. Past that, the one least recently worked in leaves, never the active one. An entry whose folder no longer exists (a worktree removed, a folder deleted) leaves the trail at the next turn, and before `/session-trail` prints; the active one stays while the session's directory exists.
 
 ### What counts as a write
 

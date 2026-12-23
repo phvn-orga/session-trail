@@ -46,7 +46,9 @@ export type Trail = {
   session: string
   /**
    * Most recent first, at most 500: past that, the one least recently worked
-   * in leaves, never the active one.
+   * in leaves, never the active one. An entry whose folder is gone leaves at
+   * the main thread's next turn start or end, and before `/session-trail`
+   * prints; the active one stays while the session's directory exists.
    */
   entries: TrailEntry[]
 }

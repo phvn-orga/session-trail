@@ -99,7 +99,14 @@ export const register: Register = on => {
     return next(e)
   })
   on('turn.start', async ($, e, next) => {
-    if (e.agentId === undefined) locate($)
+    if (e.agentId === undefined) {
+      locate($)
+      dropVanished($)
+    }
+    return next(e)
+  })
+  on('turn.complete', async ($, e, next) => {
+    if (e.agentId === undefined) dropVanished($)
     return next(e)
   })
 
@@ -171,6 +178,7 @@ export const register: Register = on => {
   })
 
   on('command.run', { command: COMMAND }, async $ => {
+    dropVanished($)
     let text = ''
     await change($, (entries, now) => {
       text = describe(entries, now)
@@ -361,6 +369,23 @@ function locate($: $): void {
   const asked = $.session.cwd()
   asked.catch(() => undefined)
   void change($, async (entries, now) => located(entries, await placeOf($, paths($).normalize(await asked)), now))
+}
+
+/**
+ * Queues the removal of the entries whose folder is gone (a worktree
+ * removed, a folder deleted), saved at once: what is no longer there is no
+ * place to go back to. The active entry stays while the session's directory
+ * exists.
+ */
+function dropVanished($: $): void {
+  const asked = $.session.cwd()
+  asked.catch(() => undefined)
+  void change($, async entries => {
+    const exists = (path: string) => $.fs.exists(path).catch(() => true)
+    const here = await asked.then(cwd => exists(cwd), () => false)
+    const kept = await Promise.all(entries.map(async entry => (entry.active && here) || (await exists(entry.path))))
+    return kept.every(Boolean) ? entries : entries.filter((_, i) => kept[i])
+  }).then(() => flush($))
 }
 
 /** `$.sessionTrail.close`: answered once the trail holds the change. */
