@@ -1,0 +1,11 @@
+{
+  "name": "session-trail",
+  "owner": { "name": "phvn-orga" },
+  "plugins": [
+    {
+      "name": "session-trail",
+      "source": "./plugin",
+      "description": "Records where a session went: each worktree or folder it read in or wrote in, who did it, and when."
+    }
+  ]
+}
