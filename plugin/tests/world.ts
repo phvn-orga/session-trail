@@ -4,6 +4,7 @@
 
 import type { On } from 'claude-code'
 import { type Engine, type MockClock, type Plugin, mock } from 'claude-code/testing'
+import type { Saves } from '../hooks/rules'
 import type { Trail, TrailAgent, TrailEntry } from '../types'
 
 /** Whether the tests run on Windows, told by how this file's URL spells its path. */
@@ -41,7 +42,7 @@ export type World = {
   /** The git worktrees, by root. */
   repos: Map<string, Repo>
   /** What each command does when it runs, by its text. */
-  effects: Map<string, () => void>
+  effects: Map<string, () => unknown>
   /** The commands Claude Code holds read-only. */
   readOnly: Set<string>
   /** The commands refused beneath the mod, and those that fail once run. */
@@ -50,6 +51,14 @@ export type World = {
   gitRuns: string[]
   /** The store's keys written, in order, and those deleted after a `-`. */
   saves: string[]
+  /** The trails last saved. */
+  saved: () => Saves | undefined
+  /** Whether the store refuses writes, as one past its limit does. */
+  store: { isFull: boolean }
+  /** The toasts shown, in order. */
+  toasts: string[]
+  /** The agents the engine lists: the subagents started. */
+  listed: string[]
   /** The trail last published, once the changes queued are applied. */
   trail: () => Promise<Trail | undefined>
 }
@@ -65,9 +74,13 @@ export function worktree(w: World, root: string, repo = `${root}/.git`): Repo {
 export function world(on: On, store: Record<string, unknown> = {}): World {
   const clock = mock.clock(on, { now: 1_000_000 })
   const saves: string[] = []
+  const values: unknown[] = []
+  const full = { isFull: false }
   // Ahead of the store's mock, which answers.
   on('store.set', { key: /./ }, (_, e, next) => {
+    if (full.isFull) return { deny: 'the store is full' }
     saves.push(e.key)
+    values.push(e.value)
     return next(e)
   })
   on('store.delete', { key: /./ }, (_, e, next) => {
@@ -79,7 +92,9 @@ export function world(on: On, store: Record<string, unknown> = {}): World {
   const session = { id: 'session-1', cwd: '/tmp' }
   const disk = new Set<string>(['/tmp'])
   const repos = new Map<string, Repo>()
-  const effects = new Map<string, () => void>()
+  const effects = new Map<string, () => unknown>()
+  const toasts: string[] = []
+  const listed: string[] = []
   const readOnly = new Set<string>()
   const fails = new Map<string, 'deny' | 'error'>()
   const gitRuns: string[] = []
@@ -99,6 +114,13 @@ export function world(on: On, store: Record<string, unknown> = {}): World {
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
   on('command.register', (_, e) => ({ value: { command: e.name } }))
   on('ui.log', () => ({ value: undefined }))
+  on('ui.toast', (_, e) => {
+    toasts.push(e.text ?? '')
+    return { value: undefined }
+  })
+  on('agent.list', () => ({
+    value: listed.map(id => ({ id, description: id, type: 'general-purpose', status: 'running', kind: 'local_agent' })),
+  }) as never)
   on('tool.check', () => ({ decision: 'allow' }) as never)
   on('fs.exists', (_, e) => ({ value: exists(e.path) }))
   on('fs.stat', (_, e) => {
@@ -129,20 +151,26 @@ export function world(on: On, store: Record<string, unknown> = {}): World {
       const header = [`# branch.oid ${repo.head}`, `# branch.head ${repo.branch}`, `# branch.upstream origin/${repo.branch}`, `# branch.ab +${gitRuns.length} -0`]
       return answer([...header, ...entries].map(item => `${item}\0`).join(''))
     }
-    if (line.startsWith('diff ')) return answer(JSON.stringify(repo.unstaged))
+    if (line.startsWith('hash-object --no-filters --stdin-paths')) {
+      const paths = (e.init?.stdin ?? '').split('\n').filter(Boolean)
+      return answer(paths.map(path => `blob(${repo.unstaged[path] ?? ''})\n`).join(''))
+    }
     return answer('', 1)
   })
   on('state.set', { plugin: 'session-trail', key: 'trail' }, (_, e, next) => {
     trails.push(e.value)
     return next(e)
   })
-  on('agent.spawn', (_, e) => ({ model: 'm', agentId: e.description }) as never)
+  on('agent.spawn', (_, e) => {
+    if (e.workflow === undefined) listed.push(e.description ?? '')
+    return { model: 'm', agentId: e.description } as never
+  })
   // The tools beneath the mod: a file under a `fail` directory errors; a command does what `effects` says.
-  on('tool.run', (_, e) => {
+  on('tool.run', async (_, e) => {
     const file = (e as { file_path?: string }).file_path ?? ''
     const command = (e as { command?: string }).command
     if (command !== undefined && fails.get(command) === 'deny') return { deny: 'refused' }
-    if (command !== undefined) effects.get(command)?.()
+    if (command !== undefined) await effects.get(command)?.()
     if (file.includes('/fail/') || (command !== undefined && fails.get(command) === 'error')) {
       return { isError: true, result: 'failed', text: 'failed' } as never
     }
@@ -159,6 +187,10 @@ export function world(on: On, store: Record<string, unknown> = {}): World {
     fails,
     gitRuns,
     saves,
+    saved: () => values.at(-1) as Saves | undefined,
+    store: full,
+    toasts,
+    listed,
     trail: async () => {
       await clock.settle()
       return trails.at(-1)

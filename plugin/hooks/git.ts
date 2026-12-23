@@ -9,7 +9,7 @@
 // command running beside it.
 
 import type { EngineInterface } from 'claude-code'
-import { type Place, type Snapshot, hasUnstaged, trackedStatus } from './rules'
+import { type Place, type Snapshot, parseStatus } from './rules'
 import { paths } from './system'
 
 type $ = EngineInterface
@@ -22,10 +22,10 @@ const GIT_TIMEOUT_MS = 5_000
  */
 const worktrees = new Map<string, Place>()
 
-/** A git command's output in `cwd`; null when it fails, times out or cannot start. */
-async function git($: $, cwd: string, args: string[]): Promise<string | null> {
+/** A git command's output in `cwd`, `stdin` written to it; null when it fails, times out or cannot start. */
+async function git($: $, cwd: string, args: string[], stdin?: string): Promise<string | null> {
   const answer = await $.process
-    .run(['git', '--no-optional-locks', ...args], { cwd, timeoutMs: GIT_TIMEOUT_MS })
+    .run(['git', '--no-optional-locks', ...args], { cwd, timeoutMs: GIT_TIMEOUT_MS, ...(stdin === undefined ? {} : { stdin }) })
     .catch(() => undefined)
   return answer === undefined || answer.exitCode !== 0 ? null : answer.stdout
 }
@@ -57,20 +57,18 @@ export async function placeOf($: $, dir: string): Promise<Place | null> {
 
 /**
  * The tracked state of the worktree at `root`; null when git does not answer.
- * The unstaged changes are read only when there are some: one `git status`
- * otherwise. A binary file reads as changed whatever its contents, so a second
- * change to one already modified is not seen.
+ * The contents on disk are hashed only for the files changed since the
+ * index: one `git status` when there are none.
  */
 export async function snapshot($: $, root: string): Promise<Snapshot | null> {
   const out = await git($, root, ['status', '--porcelain=v2', '--branch', '--no-ahead-behind', '-uno', '-z'])
   if (out === null) return null
-  const status = trackedStatus(out)
-  if (!hasUnstaged(status)) return { status, diff: null }
-  const diff = await git($, root, ['diff', '--no-ext-diff', '--no-textconv', '--no-color'])
-  return diff === null ? null : { status, diff: await digest(diff) }
-}
-
-async function digest(text: string): Promise<string> {
-  const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text))
-  return [...new Uint8Array(bytes)].map(byte => byte.toString(16).padStart(2, '0')).join('')
+  const { head, files } = parseStatus(out)
+  const read = files.filter(file => file.read).map(file => file.path)
+  // A path is a line of `--stdin-paths`: one holding a line break cannot be hashed.
+  if (read.some(path => path.includes('\n'))) return null
+  const hashed = read.length === 0 ? '' : await git($, root, ['hash-object', '--no-filters', '--stdin-paths'], `${read.join('\n')}\n`)
+  if (hashed === null) return null
+  const hashes = new Map(read.map((path, i) => [path, hashed.split('\n')[i] ?? '']))
+  return { head, files: Object.fromEntries(files.map(file => [file.path, `${file.line}\0${hashes.get(file.path) ?? ''}`])) }
 }

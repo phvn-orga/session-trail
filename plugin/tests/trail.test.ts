@@ -78,14 +78,37 @@ test("each entry keeps who read and who wrote there: main, a subagent, a workflo
 
   await edit($, `${FEATURE}/a.ts`, 'agent-wf-grandchild')
   await read($, `${FEATURE}/a.ts`, 'agent-sub')
-  await read($, `${MAIN}/a.ts`, 'agent-unknown')
+  // A stalled workflow agent retried under a new id: no spawn is raised, and the engine does not list it.
+  await read($, `${MAIN}/a.ts`, 'agent-wf-retried')
   await edit($, `${MAIN}/a.ts`)
   w.effects.set(`cd ${MAIN} && ./gen.sh`, () => (w.repos.get(MAIN)!.unstaged['b.ts'] = 'x'))
   await bash($, w, `cd ${MAIN} && ./gen.sh`, 'agent-wf')
 
   const by = Object.fromEntries((await entries(w)).map(it => [it.path, { readers: it.readers, writers: it.writers }]))
-  expect(by[MAIN]).toEqual({ readers: ['subagent'], writers: ['main', 'workflow'] })
+  expect(by[MAIN]).toEqual({ readers: ['workflow'], writers: ['main', 'workflow'] })
   expect(by[FEATURE]).toEqual({ readers: ['subagent'], writers: ['workflow'] })
+})
+
+test('a loop never seen started is a subagent while no workflow ran, or when the engine lists it', async ($, on) => {
+  const w = await started($, on)
+  await read($, `${MAIN}/a.ts`, 'agent-before-reload')
+  await spawn($, 'agent-wf', true)
+  w.listed.push('agent-listed')
+  await read($, `${FEATURE}/a.ts`, 'agent-listed')
+
+  const by = Object.fromEntries((await entries(w)).map(it => [it.path, it.readers]))
+  expect(by).toEqual({ [MAIN]: ['subagent'], [FEATURE]: ['subagent'], '/tmp': [] })
+})
+
+test("a workflow's agents outlive a reload of the mod", async ($, on) => {
+  const w = world(on)
+  worktree(w, MAIN)
+  on('state.get', { plugin: 'session-trail', key: 'workflowAgents' }, () => ({ value: { value: ['agent-wf'], version: 1 } }) as never)
+  await $.session.start(START)
+
+  await edit($, `${MAIN}/a.ts`, 'agent-wf')
+
+  expect((await entries(w)).find(it => it.path === MAIN)?.writers).toEqual(['workflow'])
 })
 
 // ---------------------------------------------------------------------------
@@ -140,6 +163,28 @@ test('a commit, which moves HEAD and leaves the worktree clean, is a write', asy
   await bash($, w, `git -C ${FEATURE} switch -c other`)
 
   expect(await done(w)).toEqual({ [FEATURE]: 'w', [MAIN]: 'w', '/tmp': 'r' })
+})
+
+test("a file another call of the session wrote while a command ran is that call's write, not the command's", async ($, on) => {
+  const w = await started($, on)
+  await spawn($, 'agent-sub', false)
+  const main = w.repos.get(MAIN)!
+  // A long test run, while a subagent edits a file of the same worktree.
+  w.effects.set(`cd ${MAIN} && nr test`, async () => {
+    main.unstaged['src/a.ts'] = 'edited'
+    await edit($, `${MAIN}/src/a.ts`, 'agent-sub')
+  })
+  await bash($, w, `cd ${MAIN} && nr test`)
+  expect((await entries(w)).find(it => it.path === MAIN)).toMatchObject({ readers: ['main'], writers: ['subagent'] })
+
+  // A change of its own beside it still makes the command a write.
+  w.effects.set(`cd ${MAIN} && nr gen`, async () => {
+    main.unstaged['src/a.ts'] = 'edited again'
+    main.unstaged['gen.ts'] = 'generated'
+    await edit($, `${MAIN}/src/a.ts`, 'agent-sub')
+  })
+  await bash($, w, `cd ${MAIN} && nr gen`)
+  expect((await entries(w)).find(it => it.path === MAIN)?.writers).toEqual(['main', 'subagent'])
 })
 
 test('a clone read for its code stays read: installed and built, it holds only untracked files', async ($, on) => {
@@ -294,7 +339,8 @@ test('a /clear starts another trail, and a resume brings the saved one back', as
   await edit($, `${MAIN}/a.ts`)
 
   await swap($, w, 'session-2')
-  expect(w.saves).toEqual(['trail:session-1'])
+  expect(w.saves).toEqual(['trails'])
+  expect(Object.keys(w.saved() ?? {})).toEqual(['session-1'])
   expect(await w.trail()).toEqual({ session: 'session-2', entries: [entry('/tmp', 1_000_000, { repo: null, active: true })] })
   await read($, `${FEATURE}/a.ts`)
 
@@ -325,18 +371,37 @@ test('a trail is saved a while after it changes, once for many changes', async (
   expect(w.saves).toEqual([])
 
   await w.clock.advance(1_000)
-  expect(w.saves).toEqual(['trail:session-1'])
+  expect(w.saves).toEqual(['trails'])
+  expect(w.saved()?.['session-1']?.entries.map(it => it.path)).toEqual([FEATURE, MAIN, '/tmp'])
 })
 
-test('the trails saved more than 30 days ago are purged at the start', async ($, on) => {
-  const now = 1_000_000
+test('a failed save is told once, and the trail is saved at the next change once the store takes it', async ($, on) => {
+  const w = await started($, on)
+  w.store.isFull = true
+  await edit($, `${MAIN}/a.ts`)
+  await w.clock.advance(10_000)
+  await edit($, `${FEATURE}/a.ts`)
+  await w.clock.advance(10_000)
+  expect(w.toasts).toHaveLength(1)
+  expect(w.toasts[0]).toContain('cannot save')
+
+  w.store.isFull = false
+  await read($, `${MAIN}/b.ts`)
+  await w.clock.advance(10_000)
+  expect(w.saved()?.['session-1']?.entries.map(it => it.path)).toEqual([MAIN, FEATURE, '/tmp'])
+})
+
+test('the trails saved more than 30 days ago are dropped at the start', async ($, on) => {
+  const now = 1_000_000_000_000
   const old = { entries: [entry(MAIN, 0)], at: now - 31 * 24 * 3600 * 1000 }
   const recent = { entries: [entry(FEATURE, 0)], at: now - 29 * 24 * 3600 * 1000 }
-  const w = world(on, { 'trail:old': old, 'trail:recent': recent, 'other:old': old })
+  const w = world(on, { trails: { old, recent }, 'trail:session-0': old })
+  await w.clock.set(now)
   await $.session.start(START)
   await w.clock.settle()
 
-  expect(w.saves).toEqual(['-trail:old'])
+  expect(w.saved()).toEqual({ recent })
+  expect(w.saves).toContain('-trail:session-0')
 })
 
 // ---------------------------------------------------------------------------

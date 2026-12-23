@@ -83,46 +83,98 @@ function capped(list: TrailEntry[]): TrailEntry[] {
 // A worktree before and after a command
 
 /**
- * What git says of a worktree's tracked state: `HEAD` (commit and branch)
- * and each tracked file that differs from it, with its index object, as
- * `git status --porcelain=v2 --branch` prints them; and a digest of the
- * unstaged changes' contents (`git diff`), null when there are none. Any
- * difference between two of them is a write.
+ * What git says of a worktree's tracked state: `HEAD` (commit and branch),
+ * and each tracked file that differs from it, by its path from the root,
+ * with its status line (the index object among it) and the object of its
+ * contents on disk when they differ from the index.
  */
-export type Snapshot = { status: string; diff: string | null }
+export type Snapshot = { head: string; files: Record<string, string> }
 
 /**
- * What `snapshot` keeps of `git status --porcelain=v2 --branch -uno -z`:
- * the `HEAD` lines and the entries, not the upstream and its distance, which
- * a fetch changes without writing in the worktree.
+ * What `git status --porcelain=v2 --branch -uno -z` says: the `HEAD` lines,
+ * not the upstream and its distance, which a fetch changes without writing
+ * in the worktree; and each tracked file, with whether its contents on disk
+ * must be read to see a later change (changed since the index, and there).
  */
-export function trackedStatus(stdout: string): string {
-  return stdout
-    .split('\0')
-    .filter(line => line !== '' && (!line.startsWith('# ') || line.startsWith('# branch.oid ') || line.startsWith('# branch.head ')))
-    .join('\0')
+export function parseStatus(stdout: string): { head: string; files: Array<{ path: string; line: string; read: boolean }> } {
+  const records = stdout.split('\0')
+  const head: string[] = []
+  const files: Array<{ path: string; line: string; read: boolean }> = []
+  for (let i = 0; i < records.length; i++) {
+    const record = records[i] as string
+    if (record.startsWith('# branch.oid ') || record.startsWith('# branch.head ')) head.push(record)
+    // The fields before the path: an ordinary entry has 8, a rename 9 and its old path in the next record, a conflict 10.
+    const fields = { '1': 8, '2': 9, u: 10 }[record[0] as string]
+    if (fields === undefined) continue
+    const path = record.split(' ').slice(fields).join(' ')
+    const line = record[0] === '2' ? `${record}\0${records[++i] ?? ''}` : record
+    const worktree = record[3]
+    files.push({ path, line, read: worktree !== '.' && worktree !== 'D' })
+  }
+  return { head: head.join('\0'), files }
 }
-
-/**
- * Whether a tracked file differs from the index, so that its contents must be
- * read to see a later change: the second letter of an entry's `XY`. A
- * staged change shows in the entry's index object already.
- */
-export function hasUnstaged(status: string): boolean {
-  return status.split('\0').some(line => /^[12u] .[^.]/.test(line))
-}
-
-/** Whether a tracked file differs from `HEAD` or the index. */
-export const isDirty = (snapshot: Snapshot): boolean => snapshot.status.split('\0').some(line => !line.startsWith('# '))
 
 /**
  * Whether a command wrote in a worktree, given what git said before it ran
- * (undefined: the worktree was not there, as before a clone) and after. A
- * worktree new to the command is written in only when a tracked file differs.
+ * (undefined: the worktree was not there, as before a clone) and after,
+ * leaving out `others`, the files another call of the session wrote
+ * meanwhile, which that call counts. A worktree new to the command is
+ * written in only where a tracked file differs.
  */
-export function wroteIn(before: Snapshot | undefined, after: Snapshot): boolean {
-  if (before === undefined) return isDirty(after)
-  return before.status !== after.status || before.diff !== after.diff
+export function wroteIn(before: Snapshot | undefined, after: Snapshot, others: readonly string[] = []): boolean {
+  const mine = (path: string) => !others.includes(path)
+  if (before === undefined) return Object.keys(after.files).some(mine)
+  if (before.head !== after.head) return true
+  const paths = new Set([...Object.keys(before.files), ...Object.keys(after.files)])
+  return [...paths].some(path => mine(path) && before.files[path] !== after.files[path])
+}
+
+// ---------------------------------------------------------------------------
+// What the store keeps
+
+/** A conversation's trail as saved, and when. */
+export type Saved = { entries: TrailEntry[]; at: number }
+/** The trails saved, by conversation. */
+export type Saves = Record<string, Saved>
+
+/**
+ * How much of the store the trails may take, in bytes of JSON: the store is
+ * one file every session shares, refused past 4 MiB.
+ */
+export const STORE_BUDGET = 2 * 1024 * 1024
+
+const bytes = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).length
+
+/**
+ * `saves` within `budget`: those saved more than 30 days ago leave, then the
+ * ones saved longest ago, never `keep` (the one being saved); when it alone
+ * is past the budget, its least recent entries leave.
+ */
+export function fitted(saves: Saves, now: number, keep?: string, budget = STORE_BUDGET): Saves {
+  const kept = Object.entries(saves).filter(([id, saved]) => id === keep || now - saved.at <= KEEP_MS)
+  // `{"id":value,...}`: a brace, then each member's key, colon, value and a comma or the closing brace.
+  const sizes = new Map(kept.map(([id, saved]) => [id, bytes(id) + 1 + bytes(saved) + 1]))
+  let total = 1 + [...sizes.values()].reduce((sum, size) => sum + size, 0)
+  const oldestFirst = kept.filter(([id]) => id !== keep).sort(([, a], [, b]) => a.at - b.at)
+  const dropped = new Set<string>()
+  for (const [id] of oldestFirst) {
+    if (total <= budget) break
+    dropped.add(id)
+    total -= sizes.get(id) ?? 0
+  }
+  const result: Saves = Object.fromEntries(kept.filter(([id]) => !dropped.has(id)))
+  const own = keep === undefined ? undefined : result[keep]
+  if (own !== undefined && total > budget) {
+    const entries = [...own.entries]
+    while (entries.length > 0 && total > budget) total -= bytes(entries.pop()) + 1
+    result[keep as string] = { ...own, entries }
+    // The count above is close, not exact, at the last entries: the text decides.
+    while (entries.length > 0 && bytes(result) > budget) {
+      entries.pop()
+      result[keep as string] = { ...own, entries }
+    }
+  }
+  return result
 }
 
 // ---------------------------------------------------------------------------

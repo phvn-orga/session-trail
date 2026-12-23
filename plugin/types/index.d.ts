@@ -76,6 +76,8 @@ declare module 'claude-code' {
     'session-trail': {
       /** The current conversation's trail; absent until this mod's first start. */
       trail: Trail
+      /** This mod's bookkeeping: the ids of the agents workflows started, which outlive a reload of it. */
+      workflowAgents: string[]
     }
   }
 }
