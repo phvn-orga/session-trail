@@ -1,0 +1,361 @@
+// The trail: where the session read and wrote, who did, when, and where it is now.
+
+import type { On } from 'claude-code'
+import { type Engine, expect, test } from 'claude-code/testing'
+import { MAX_ENTRIES } from '../hooks/rules'
+import type { TrailEntry } from '../types'
+import { START, type World, bash, caller, close, done, edit, entry, read, show, spawn, swap, world, worktree } from './world'
+
+const MAIN = '/lab/repo/main'
+const FEATURE = '/lab/repo/feature'
+const LIB = '/lab/lib'
+
+/** A world whose session sits in `/tmp`, outside git, with the worktrees `MAIN` and `FEATURE`. */
+async function started($: Engine, on: On): Promise<World> {
+  const w = world(on)
+  worktree(w, MAIN)
+  worktree(w, FEATURE)
+  await $.session.start(START)
+  return w
+}
+
+const entries = async (w: World): Promise<TrailEntry[]> => (await w.trail())?.entries ?? []
+
+// ---------------------------------------------------------------------------
+// Files
+
+test("an Edit marks its file's worktree as written, a Read as read, the latest first", async ($, on) => {
+  const w = world(on)
+  worktree(w, MAIN)
+  worktree(w, FEATURE)
+  w.session.cwd = MAIN
+  await $.session.start(START)
+
+  await read($, `${MAIN}/src/a.ts`)
+  await w.clock.advance(1_000)
+  await edit($, `${FEATURE}/b.ts`)
+  await w.clock.advance(1_000)
+  await $.tool.run({ tool: 'Write', file_path: `${FEATURE}/docs/c.md`, content: '', tool_use_id: 'w-1' } as never)
+
+  expect(await entries(w)).toEqual([
+    entry(FEATURE, 1_002_000, { writers: ['main'], firstAt: 1_001_000 }),
+    entry(MAIN, 1_000_000, { readers: ['main'], active: true }),
+  ])
+})
+
+test('a file outside git marks its folder; a failed call marks nothing', async ($, on) => {
+  const w = await started($, on)
+  w.disk.add('/home/me/notes')
+
+  await edit($, `${MAIN}/fail/a.ts`)
+  await read($, '/home/me/notes/todo.md')
+  await $.tool.run({ tool: 'NotebookEdit', notebook_path: '/home/me/notes/n.ipynb', new_source: '', tool_use_id: 'n-1' } as never)
+
+  expect(await done(w)).toEqual({ '/home/me/notes': 'rw', '/tmp': '' })
+  expect((await entries(w))[0]?.repo).toBeNull()
+})
+
+test('a search marks the folder it searches, or the one holding the file it searches', async ($, on) => {
+  const w = await started($, on)
+
+  await $.tool.run({ tool: 'Grep', pattern: 'x', path: `${MAIN}/src`, tool_use_id: 'g-1' } as never)
+  await $.tool.run({ tool: 'Glob', pattern: '*.ts', path: `${FEATURE}/a.ts`, tool_use_id: 'g-2' } as never)
+  await $.tool.run({ tool: 'LSP', operation: 'hover', filePath: `${FEATURE}/b.ts`, line: 1, character: 1, tool_use_id: 'l-1' } as never)
+
+  expect(await done(w)).toEqual({ [FEATURE]: 'r', [MAIN]: 'r', '/tmp': '' })
+})
+
+// ---------------------------------------------------------------------------
+// Who
+
+test("each entry keeps who read and who wrote there: main, a subagent, a workflow's agent", async ($, on) => {
+  const w = await started($, on)
+  await spawn($, 'agent-wf', true)
+  await spawn($, 'agent-sub', false)
+  // Started from a workflow's loop, at any depth: the workflow's too.
+  await spawn($, 'agent-wf-child', false, 'agent-wf')
+  await spawn($, 'agent-wf-grandchild', false, 'agent-wf-child')
+
+  await edit($, `${FEATURE}/a.ts`, 'agent-wf-grandchild')
+  await read($, `${FEATURE}/a.ts`, 'agent-sub')
+  await read($, `${MAIN}/a.ts`, 'agent-unknown')
+  await edit($, `${MAIN}/a.ts`)
+  w.effects.set(`cd ${MAIN} && ./gen.sh`, () => (w.repos.get(MAIN)!.unstaged['b.ts'] = 'x'))
+  await bash($, w, `cd ${MAIN} && ./gen.sh`, 'agent-wf')
+
+  const by = Object.fromEntries((await entries(w)).map(it => [it.path, { readers: it.readers, writers: it.writers }]))
+  expect(by[MAIN]).toEqual({ readers: ['subagent'], writers: ['main', 'workflow'] })
+  expect(by[FEATURE]).toEqual({ readers: ['subagent'], writers: ['workflow'] })
+})
+
+// ---------------------------------------------------------------------------
+// Bash: a write is what changed
+
+test('a command that only reads lists the places it ran in as read', async ($, on) => {
+  const w = await started($, on)
+
+  await bash($, w, `cd ${MAIN} && git status && grep -rn x src`)
+  await bash($, w, `git -C ${FEATURE} log`)
+
+  expect(await done(w)).toEqual({ [FEATURE]: 'r', [MAIN]: 'r', '/tmp': 'r' })
+})
+
+test('a command that changes a tracked file is a write whatever its text; one that changes none is a read whatever its text', async ($, on) => {
+  const w = await started($, on)
+  // A program the classifier holds as a reader, that rewrites a tracked file all the same.
+  w.effects.set(`cd ${MAIN} && grep -rn x src`, () => (w.repos.get(MAIN)!.unstaged['src/a.ts'] = 'new'))
+  await bash($, w, `cd ${MAIN} && grep -rn x src`)
+  // A program the classifier holds as a writer, that changes nothing git tracks.
+  await bash($, w, `cd ${FEATURE} && make && rm -rf dist`)
+
+  expect(await done(w)).toEqual({ [FEATURE]: 'r', [MAIN]: 'w', '/tmp': 'r' })
+})
+
+test('a file already changed and changed again is a write; so is a staged change', async ($, on) => {
+  const w = await started($, on)
+  const main = w.repos.get(MAIN)!
+  main.unstaged['a.ts'] = 'one'
+  w.repos.get(FEATURE)!.staged['b.ts'] = 'h1'
+  w.effects.set(`cd ${MAIN} && ./fmt`, () => (main.unstaged['a.ts'] = 'two'))
+  w.effects.set(`cd ${FEATURE} && git add b.ts`, () => (w.repos.get(FEATURE)!.staged['b.ts'] = 'h2'))
+
+  await bash($, w, `cd ${MAIN} && ./fmt`)
+  await bash($, w, `cd ${FEATURE} && git add b.ts`)
+
+  expect(await done(w)).toEqual({ [FEATURE]: 'w', [MAIN]: 'w', '/tmp': 'r' })
+})
+
+test('a commit, which moves HEAD and leaves the worktree clean, is a write', async ($, on) => {
+  const w = await started($, on)
+  const main = w.repos.get(MAIN)!
+  main.staged['a.ts'] = 'h1'
+  w.effects.set(`cd ${MAIN} && git commit -m x`, () => {
+    main.head = 'c2'
+    main.staged = {}
+  })
+  // Switching to a branch at the same commit moves HEAD too.
+  w.effects.set(`git -C ${FEATURE} switch -c other`, () => (w.repos.get(FEATURE)!.branch = 'other'))
+
+  await bash($, w, `cd ${MAIN} && git commit -m x`)
+  await bash($, w, `git -C ${FEATURE} switch -c other`)
+
+  expect(await done(w)).toEqual({ [FEATURE]: 'w', [MAIN]: 'w', '/tmp': 'r' })
+})
+
+test('a clone read for its code stays read: installed and built, it holds only untracked files', async ($, on) => {
+  const w = await started($, on)
+  const clone = `git clone https://example.test/lib.git ${LIB} && cd ${LIB} && npm install`
+  // The clone makes a clean worktree; the install and the build only add untracked files.
+  w.effects.set(clone, () => worktree(w, LIB))
+
+  await bash($, w, clone)
+  await bash($, w, `cd ${LIB} && npm run build && git fetch`)
+
+  expect(await done(w)).toEqual({ [LIB]: 'r', '/tmp': 'r' })
+})
+
+test('a clone changed by the command that made it is written in', async ($, on) => {
+  const w = await started($, on)
+  const command = `git clone https://example.test/lib.git ${LIB} && cd ${LIB} && ./patch.sh`
+  w.effects.set(command, () => (worktree(w, LIB).unstaged['src/a.ts'] = 'patched'))
+
+  await bash($, w, command)
+
+  expect(await done(w)).toEqual({ [LIB]: 'w', '/tmp': 'r' })
+})
+
+test('a command the engine holds read-only is a read, and runs no git status', async ($, on) => {
+  const w = await started($, on)
+  const command = `cd ${MAIN} && ls`
+  w.readOnly.add(command)
+  w.gitRuns.length = 0
+
+  await bash($, w, command)
+
+  expect(await done(w)).toEqual({ [MAIN]: 'r', '/tmp': 'r' })
+  expect(w.gitRuns.filter(run => run.startsWith('status'))).toEqual([])
+})
+
+test('outside git, the classifier tells a write from the text', async ($, on) => {
+  const w = await started($, on)
+  w.disk.add('/home/me/scratch')
+
+  await bash($, w, 'cd /home/me/scratch && ls')
+  expect(await done(w)).toEqual({ '/home/me/scratch': 'r', '/tmp': 'r' })
+  await bash($, w, 'cd /home/me/scratch && touch a')
+  expect(await done(w)).toEqual({ '/home/me/scratch': 'rw', '/tmp': 'r' })
+})
+
+test('a command that failed counts, one refused beneath does not', async ($, on) => {
+  const w = await started($, on)
+  w.fails.set(`cd ${MAIN} && rm -rf target`, 'deny')
+  w.fails.set(`cd ${MAIN} && nr test`, 'error')
+  w.effects.set(`cd ${MAIN} && nr test`, () => (w.repos.get(MAIN)!.unstaged['snap'] = 'x'))
+
+  await bash($, w, `cd ${MAIN} && rm -rf target`)
+  expect(await done(w)).toEqual({ '/tmp': '' })
+  await bash($, w, `cd ${MAIN} && nr test`)
+  expect(await done(w)).toEqual({ [MAIN]: 'w', '/tmp': 'r' })
+})
+
+// ---------------------------------------------------------------------------
+// Where the session is
+
+test('the entry holding the session directory is active, listed as soon as it moves there', async ($, on) => {
+  const w = world(on)
+  worktree(w, MAIN)
+  worktree(w, FEATURE)
+  w.session.cwd = `${MAIN}/src`
+  await $.session.start(START)
+  expect(await entries(w)).toEqual([entry(MAIN, 1_000_000, { active: true })])
+
+  await w.clock.advance(1_000)
+  w.session.cwd = FEATURE
+  await $.tool.run({ tool: 'EnterWorktree', path: FEATURE, tool_use_id: 'e-1' } as never)
+  expect(await entries(w)).toEqual([entry(FEATURE, 1_001_000, { active: true }), entry(MAIN, 1_000_000)])
+
+  // Back in a listed one, at the start of a turn: the flag moves, and the entry is dated.
+  await w.clock.advance(1_000)
+  w.session.cwd = MAIN
+  await $.turn.start({ text: 'hi', turnId: 't-1' })
+  expect(await entries(w)).toEqual([entry(MAIN, 1_002_000, { active: true, firstAt: 1_000_000 }), entry(FEATURE, 1_001_000)])
+
+  // Outside git, the folder itself.
+  w.session.cwd = '/tmp'
+  await $.tool.run({ tool: 'ExitWorktree', action: 'keep', tool_use_id: 'x-1' } as never)
+  expect((await entries(w)).map(it => [it.path, it.active])).toEqual([['/tmp', true], [MAIN, false], [FEATURE, false]])
+})
+
+test("a subagent's command in another worktree lists it without moving the active entry", async ($, on) => {
+  const w = world(on)
+  worktree(w, MAIN)
+  worktree(w, FEATURE)
+  w.session.cwd = MAIN
+  await $.session.start(START)
+  await spawn($, 'agent-sub', false)
+
+  await bash($, w, `cd ${FEATURE} && nr test`, 'agent-sub')
+
+  expect(await entries(w)).toEqual([
+    entry(FEATURE, 1_000_000, { readers: ['subagent'] }),
+    entry(MAIN, 1_000_000, { readers: ['subagent'], active: true }),
+  ])
+})
+
+// ---------------------------------------------------------------------------
+// The cap
+
+test('past 500 entries, the least recent leaves first, never the active one', { timeoutMs: 60_000 }, async ($, on) => {
+  const w = world(on)
+  worktree(w, MAIN)
+  w.session.cwd = MAIN
+  await $.session.start(START)
+  const folders = Array.from({ length: MAX_ENTRIES }, (_, i) => `/data/f${i}`)
+  for (const folder of folders) w.disk.add(folder)
+
+  for (const folder of folders) {
+    await w.clock.advance(1)
+    await read($, `${folder}/a.txt`)
+  }
+
+  const list = await entries(w)
+  expect(list).toHaveLength(MAX_ENTRIES)
+  expect(list.at(-1)?.path).toBe(MAIN)
+  expect(list.at(-1)?.active).toBe(true)
+  expect(list.map(it => it.path)).not.toContain('/data/f0')
+  expect(list[0]?.path).toBe(`/data/f${MAX_ENTRIES - 1}`)
+})
+
+// ---------------------------------------------------------------------------
+// Close
+
+test('a closed entry reads as only read until the session writes there again', { plugins: [caller] }, async ($, on) => {
+  const w = await started($, on)
+  await spawn($, 'agent-sub', false)
+  await edit($, `${FEATURE}/a.ts`, 'agent-sub')
+  await read($, `${FEATURE}/b.ts`)
+
+  expect(await close($, FEATURE)).toBe(true)
+  expect((await entries(w)).find(it => it.path === FEATURE)).toMatchObject({ readers: ['main', 'subagent'], writers: [] })
+
+  await read($, `${FEATURE}/b.ts`)
+  expect((await entries(w)).find(it => it.path === FEATURE)?.writers).toEqual([])
+  await edit($, `${FEATURE}/a.ts`)
+  expect((await entries(w)).find(it => it.path === FEATURE)?.writers).toEqual(['main'])
+
+  expect(await close($, `${FEATURE}/src`)).toBe(false)
+})
+
+// ---------------------------------------------------------------------------
+// Per conversation
+
+test('a /clear starts another trail, and a resume brings the saved one back', async ($, on) => {
+  const w = await started($, on)
+  await edit($, `${MAIN}/a.ts`)
+
+  await swap($, w, 'session-2')
+  expect(w.saves).toEqual(['trail:session-1'])
+  expect(await w.trail()).toEqual({ session: 'session-2', entries: [entry('/tmp', 1_000_000, { repo: null, active: true })] })
+  await read($, `${FEATURE}/a.ts`)
+
+  // Back to the first one: as it was saved, and where the session is now.
+  await swap($, w, 'session-1')
+  const back = await w.trail()
+  expect(back?.session).toBe('session-1')
+  expect(Object.fromEntries((back?.entries ?? []).map(it => [it.path, it.writers]))).toEqual({ '/tmp': [], [MAIN]: ['main'] })
+})
+
+test('a reloaded mod takes the trail back from its state', async ($, on) => {
+  const w = world(on)
+  worktree(w, MAIN)
+  const before = entry(FEATURE, 900_000, { writers: ['main'] })
+  on('state.get', { plugin: 'session-trail', key: 'trail' }, () => ({ value: { value: { session: 'session-1', entries: [before] }, version: 1 } }) as never)
+  await $.session.start(START)
+
+  await edit($, `${MAIN}/a.ts`)
+
+  expect((await entries(w)).map(it => it.path)).toEqual([MAIN, '/tmp', FEATURE])
+})
+
+test('a trail is saved a while after it changes, once for many changes', async ($, on) => {
+  const w = await started($, on)
+  await edit($, `${MAIN}/a.ts`)
+  await read($, `${FEATURE}/a.ts`)
+  await w.clock.advance(9_000)
+  expect(w.saves).toEqual([])
+
+  await w.clock.advance(1_000)
+  expect(w.saves).toEqual(['trail:session-1'])
+})
+
+test('the trails saved more than 30 days ago are purged at the start', async ($, on) => {
+  const now = 1_000_000
+  const old = { entries: [entry(MAIN, 0)], at: now - 31 * 24 * 3600 * 1000 }
+  const recent = { entries: [entry(FEATURE, 0)], at: now - 29 * 24 * 3600 * 1000 }
+  const w = world(on, { 'trail:old': old, 'trail:recent': recent, 'other:old': old })
+  await $.session.start(START)
+  await w.clock.settle()
+
+  expect(w.saves).toEqual(['-trail:old'])
+})
+
+// ---------------------------------------------------------------------------
+// The command
+
+test('/session-trail prints the trail, most recent first', async ($, on) => {
+  const w = await started($, on)
+  w.disk.add('/home/me/notes')
+  await read($, '/home/me/notes/a.md')
+  await w.clock.advance(5 * 60_000)
+  await edit($, `${MAIN}/a.ts`)
+  await w.clock.advance(60_000)
+
+  expect(await show($)).toBe(
+    [
+      'Where the session went, most recent first (3):',
+      `- ${MAIN} · written by main · last 1 min ago, first 1 min ago`,
+      '- /home/me/notes (outside git) · read by main · last 6 min ago, first 6 min ago',
+      '- /tmp (outside git, here) · last 6 min ago, first 6 min ago',
+    ].join('\n'),
+  )
+})
