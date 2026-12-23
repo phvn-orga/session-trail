@@ -312,6 +312,44 @@ test('past 500 entries, the least recent leaves first, never the active one', { 
 })
 
 // ---------------------------------------------------------------------------
+// Folders gone
+
+test("an entry whose folder is gone leaves at a main thread's turn, and the trail is saved", async ($, on) => {
+  const w = await started($, on)
+  w.disk.add('/home/me/notes')
+  await read($, '/home/me/notes/a.md')
+  await edit($, `${FEATURE}/a.ts`)
+  await read($, `${MAIN}/a.ts`)
+  await w.clock.advance(10_000)
+  w.saves.length = 0
+
+  // A worktree removed, a folder deleted; a subagent's turn checks nothing.
+  w.disk.delete(FEATURE)
+  w.disk.delete('/home/me/notes')
+  await $.turn.start({ text: '', turnId: 't-sub', agentId: 'agent-sub' } as never)
+  expect(Object.keys(await done(w))).toEqual([MAIN, FEATURE, '/home/me/notes', '/tmp'])
+
+  await $.turn.complete({ turnId: 't-1', answer: '', durationMs: 1, isAborted: false, reason: 'answer' } as never)
+  expect(await done(w)).toEqual({ [MAIN]: 'r', '/tmp': '' })
+  await w.clock.advance(10_000)
+  expect(w.saved()?.['session-1']?.entries.map(it => it.path)).toEqual([MAIN, '/tmp'])
+})
+
+test('/session-trail leaves out what is gone; the active entry stays while the session directory is there', async ($, on) => {
+  const w = world(on)
+  worktree(w, MAIN)
+  worktree(w, FEATURE)
+  w.session.cwd = MAIN
+  await $.session.start(START)
+  await read($, `${FEATURE}/a.ts`)
+  expect(await show($)).toContain(FEATURE)
+
+  w.disk.delete(FEATURE)
+  expect(await show($)).not.toContain(FEATURE)
+  expect(await show($)).toContain(MAIN)
+})
+
+// ---------------------------------------------------------------------------
 // Close
 
 test('a closed entry reads as only read until the session writes there again', { plugins: [caller] }, async ($, on) => {
