@@ -19,7 +19,7 @@ export function samePath(engine: string | undefined, given: string): boolean {
   return engine !== undefined && plain(engine) === plain(given)
 }
 
-const plain = (path: string) => (ON_WINDOWS ? path.replace(/^[A-Za-z]:/, '').replaceAll('\\', '/') : path)
+export const plain = (path: string) => (ON_WINDOWS ? path.replace(/^[A-Za-z]:/, '').replaceAll('\\', '/') : path)
 
 /**
  * A git worktree's state as `git status` and `git diff` tell it: `HEAD`, the
@@ -39,6 +39,9 @@ export type World = {
   session: { id: string; cwd: string }
   /** The directories and files that exist. */
   disk: Set<string>
+  /** When a file was last written (0 when left out), and where a link leads. */
+  mtimes: Map<string, number>
+  links: Map<string, string>
   /** The git worktrees, by root. */
   repos: Map<string, Repo>
   /** What each command does when it runs, by its text. */
@@ -88,9 +91,11 @@ export function world(on: On, store: Record<string, unknown> = {}): World {
     return next(e)
   })
   mock.store(on, store)
-  mock.env(on, { HOME: '/home/me' })
+  mock.env(on, { HOME: '/home/me', TMPDIR: '/tmp', TMP: '/tmp', TEMP: '/home/me/AppData/Temp' })
   const session = { id: 'session-1', cwd: '/tmp' }
   const disk = new Set<string>(['/tmp'])
+  const mtimes = new Map<string, number>()
+  const links = new Map<string, string>()
   const repos = new Map<string, Repo>()
   const effects = new Map<string, () => unknown>()
   const toasts: string[] = []
@@ -127,7 +132,8 @@ export function world(on: On, store: Record<string, unknown> = {}): World {
   on('fs.stat', (_, e) => {
     if (!exists(e.path)) throw new Error(`ENOENT: ${e.path}`)
     const kind = /\.\w+$/.test(e.path) ? 'file' : 'dir'
-    return { value: { kind, size: 0, mtimeMs: 0, isLink: false } } as never
+    const of = <T>(known: Map<string, T>) => [...known].find(([path]) => samePath(e.path, path))?.[1]
+    return { value: { kind, size: 0, mtimeMs: of(mtimes) ?? 0, isLink: false, realPath: of(links) ?? e.path } } as never
   })
   on('process.run', (_, e) => {
     const [program, ...args] = e.argv
@@ -182,6 +188,8 @@ export function world(on: On, store: Record<string, unknown> = {}): World {
     clock,
     session,
     disk,
+    mtimes,
+    links,
     repos,
     effects,
     readOnly,

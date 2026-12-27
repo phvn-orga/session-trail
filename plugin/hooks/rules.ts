@@ -11,14 +11,17 @@ export const AGENTS: readonly TrailAgent[] = ['main', 'subagent', 'workflow']
 /** The most entries a trail keeps: only to bound the state and the store. */
 export const MAX_ENTRIES = 500
 
+/** The most files an entry keeps, to bound the state and the store. */
+export const MAX_FILES = 100
+
 /** How long a conversation's trail is kept for a resume after it was last saved. */
 export const KEEP_MS = 30 * 24 * 3600 * 1000
 
 /** A git worktree (`repo` its common git directory) or a folder outside git (`repo` null). */
-export type Place = { path: string; repo: string | null }
+export type Place = { path: string; repo: string | null; temporary?: true }
 
 /** What one tool call did in one place. */
-export type Work = Place & { kind: 'read' | 'write' }
+export type Work = Place & { kind: 'read' | 'write'; files?: readonly string[] }
 
 const union = (list: readonly TrailAgent[], agent: TrailAgent) => AGENTS.filter(kind => kind === agent || list.includes(kind))
 
@@ -38,7 +41,11 @@ export function worked(entries: readonly TrailEntry[], works: readonly Work[], a
       firstAt: before?.firstAt ?? at,
       lastAt: at,
       active: before?.active ?? false,
+      ...(work.temporary === true && { temporary: true }),
     }
+    // A folder that became a worktree has git to tell its files.
+    const files = work.repo === null ? [...new Set([...(work.files ?? []), ...(before?.files ?? [])])].slice(0, MAX_FILES) : []
+    if (files.length > 0) entry.files = files
     next = [entry, ...next.filter(other => other !== before)]
   }
   return capped(next)
@@ -55,7 +62,7 @@ export function located(entries: readonly TrailEntry[], place: Place | null, at:
   const others = entries.filter(entry => entry !== before).map(entry => (entry.active ? { ...entry, active: false } : entry))
   if (place === null) return others
   const entry: TrailEntry = before === undefined
-    ? { path: place.path, repo: place.repo, readers: [], writers: [], firstAt: at, lastAt: at, active: true }
+    ? { ...place, readers: [], writers: [], firstAt: at, lastAt: at, active: true }
     : { ...before, lastAt: at, active: true }
   return capped([entry, ...others])
 }
@@ -66,7 +73,8 @@ export function closed(entries: readonly TrailEntry[], path: string): { entries:
   if (entry === undefined) return { entries, found: false }
   if (entry.writers.length === 0) return { entries, found: true }
   const readers = AGENTS.filter(kind => entry.readers.includes(kind) || entry.writers.includes(kind))
-  return { entries: entries.map(it => (it === entry ? { ...entry, readers, writers: [] } : it)), found: true }
+  const { files: _, ...kept } = entry
+  return { entries: entries.map(it => (it === entry ? { ...kept, readers, writers: [] } : it)), found: true }
 }
 
 /** `list`, most recent first, within `MAX_ENTRIES`: the least recent leaves first, never the active one. */

@@ -29,8 +29,8 @@ import type { SessionTrail, Trail, TrailAgent, TrailEntry } from '../types'
 import { placeOf, snapshot } from './git'
 import { type Place, type Saves, type Snapshot, type Work, closed, describe, fitted, located, worked, wroteIn } from './rules'
 import { commandDirs, resolveDir } from './shell'
-import { home as homeOf, paths } from './system'
-import { commandWrites } from './writes'
+import { fromTemp, home as homeOf, mountedTemp, paths } from './system'
+import { type Writes, commandWrites } from './writes'
 
 type $ = EngineInterface
 
@@ -139,7 +139,7 @@ export const register: Register = on => {
       // and may have written before it failed.
       if (call !== undefined && result.deny === undefined) {
         // Read before the answer goes back: the model's next call must not count as this one's change.
-        const works = await bashWorks($, e.command, call, isReadOnly || result.isReadOnly === true, others).catch(() => [])
+        const works = await bashWorks($, call, isReadOnly || result.isReadOnly === true, others).catch(() => [])
         record($, Promise.resolve(call.session), agentOf($, e.agentId), async () => works)
       }
       if (e.agentId === undefined) locate($)
@@ -236,9 +236,11 @@ async function addWorkflowAgent($: $, agentId: string): Promise<void> {
 /** What a Bash call holds from before it ran: where it runs and, unless it is read-only, git's view of each worktree there. */
 type BashCall = {
   session: string
-  cwd: string | undefined
-  home: string | undefined
   dirs: string[]
+  /** What the classifier reads that it writes; null for a read-only command. */
+  writes: Writes | null
+  /** Each file it names as written, as it was before; absent when there was none. */
+  stamps: Map<string, string>
   /** Each directory's place before the command ran; null where it did not exist. */
   places: Map<string, Place | null>
   /** Each worktree's tracked state, by root; null where git did not answer. */
@@ -249,15 +251,31 @@ type BashCall = {
 async function bashCall($: $, command: string, isReadOnly: boolean): Promise<BashCall> {
   const [session, dir, home] = await Promise.all([$.session.id(), $.session.cwd().catch(() => undefined), homeOf($)])
   const cwd = dir === undefined ? undefined : paths($).normalize(dir)
-  const dirs = commandDirs(command, cwd).filter(path => paths($).isAbsolute(path))
+  const temp = await mountedTemp($)
+  const dirs = commandDirs(command, cwd).map(path => fromTemp(path, temp)).filter(path => paths($).isAbsolute(path))
+  const read = isReadOnly ? null : commandWrites(command, cwd, home)
+  const writes = read && { ...read, paths: read.paths.map(path => fromTemp(path, temp)) }
+  const stamps = new Map<string, string>()
   const places = new Map<string, Place | null>()
   const snapshots = new Map<string, Snapshot | null>()
-  if (!isReadOnly) {
+  if (writes !== null) {
+    await Promise.all(
+      writes.paths.map(async path => {
+        const stamp = await stampOf($, path)
+        if (stamp !== undefined) stamps.set(path, stamp)
+      }),
+    )
     for (const dir of dirs) places.set(dir, await placeOf($, dir))
     const roots = new Set([...places.values()].filter(place => place?.repo != null).map(place => (place as Place).path))
     await Promise.all([...roots].map(async root => snapshots.set(root, await snapshot($, root))))
   }
-  return { session, cwd, home, dirs, places, snapshots }
+  return { session, dirs, writes, stamps, places, snapshots }
+}
+
+/** What tells that a file changed; undefined when `path` is not a file. */
+async function stampOf($: $, path: string): Promise<string | undefined> {
+  const stat = await $.fs.stat(path).catch(() => undefined)
+  return stat?.kind === 'file' ? `${stat.mtimeMs} ${stat.size}` : undefined
 }
 
 /**
@@ -266,10 +284,10 @@ async function bashCall($: $, command: string, isReadOnly: boolean): Promise<Bas
  * command made (a clone), a tracked file that differs from `HEAD`; where git
  * cannot tell, or outside git, what the classifier reads in the command.
  */
-async function bashWorks($: $, command: string, call: BashCall, readOnly: boolean, others: ReadonlySet<string>): Promise<Work[]> {
+async function bashWorks($: $, call: BashCall, readOnly: boolean, others: ReadonlySet<string>): Promise<Work[]> {
   const works: Work[] = []
   let classified: ((path: string) => boolean) | undefined
-  const classifier = (path: string) => (classified ??= writtenIn(command, call.cwd, call.home))(path)
+  const classifier = (path: string) => (classified ??= writtenIn(call.writes))(path)
   for (const dir of call.dirs) {
     const place = await placeOf($, dir)
     if (place === null || works.some(work => work.path === place.path)) continue
@@ -280,7 +298,34 @@ async function bashWorks($: $, command: string, call: BashCall, readOnly: boolea
         : await wroteInWorktree($, call, dir, place, classifier, others)
     works.push({ ...place, kind: wrote ? 'write' : 'read' })
   }
-  return works
+  return readOnly ? works : withNamedFiles($, call, works)
+}
+
+/**
+ * `works` with the files the command names outside git and that it created or
+ * changed, whichever folder it ran in: a folder it did not run in comes first, so that where it
+ * ran stays the latest.
+ */
+async function withNamedFiles($: $, call: BashCall, works: Work[]): Promise<Work[]> {
+  const named = new Map<string, { place: Place; files: string[] }>()
+  for (const path of call.writes?.paths ?? []) {
+    const stamp = await stampOf($, path)
+    if (stamp === undefined || stamp === call.stamps.get(path)) continue
+    const place = await placeOf($, paths($).parent(path))
+    if (place === null || place.repo !== null) continue
+    const found = named.get(place.path) ?? { place, files: [] }
+    named.set(place.path, { place, files: [...found.files, path] })
+  }
+  const elsewhere = [...named.values()]
+    .filter(({ place }) => !works.some(work => work.path === place.path))
+    .map(({ place, files }): Work => ({ ...place, kind: 'write', files }))
+  return [
+    ...elsewhere,
+    ...works.map((work): Work => {
+      const found = named.get(work.path)
+      return found === undefined ? work : { ...work, kind: 'write', files: found.files }
+    }),
+  ]
 }
 
 async function wroteInWorktree(
@@ -307,8 +352,9 @@ async function wroteInWorktree(
  * holding a path it writes, or under one, every one when it may write a
  * place it does not name.
  */
-function writtenIn(command: string, cwd: string | undefined, home: string | undefined): (path: string) => boolean {
-  const { paths, elsewhere } = commandWrites(command, cwd, home)
+function writtenIn(writes: Writes | null): (path: string) => boolean {
+  if (writes === null) return () => false
+  const { paths, elsewhere } = writes
   if (elsewhere) return () => true
   // A root (`/`, `C:/`) already ends with its separator.
   return root =>
@@ -326,7 +372,8 @@ function fileWork($: $, file: string, kind: Work['kind'], agentId: string | unde
     const sys = paths($)
     const path = resolveDir(sys.normalize(await cwd), sys.normalize(file))
     const place = path === undefined ? null : await placeOf($, sys.parent(path))
-    return place === null ? [] : [{ ...place, kind }]
+    if (place === null) return []
+    return [{ ...place, kind, ...(kind === 'write' && { files: [path as string] }) }]
   })
 }
 
@@ -384,7 +431,19 @@ function dropVanished($: $): void {
     const exists = (path: string) => $.fs.exists(path).catch(() => true)
     const here = await asked.then(cwd => exists(cwd), () => false)
     const kept = await Promise.all(entries.map(async entry => (entry.active && here) || (await exists(entry.path))))
-    return kept.every(Boolean) ? entries : entries.filter((_, i) => kept[i])
+    const left = await Promise.all(
+      entries
+        .filter((_, i) => kept[i])
+        .map(async entry => {
+          if (entry.files === undefined) return entry
+          const there = await Promise.all(entry.files.map(exists))
+          if (there.every(Boolean)) return entry
+          const { files, ...rest } = entry
+          const still = files.filter((_, i) => there[i])
+          return still.length === 0 ? rest : { ...rest, files: still }
+        }),
+    )
+    return left.length === entries.length && left.every((entry, i) => entry === entries[i]) ? entries : left
   }).then(() => flush($))
 }
 
@@ -514,6 +573,7 @@ const isEntry = (value: unknown): value is TrailEntry => {
     (entry.repo === null || typeof entry.repo === 'string') &&
     Array.isArray(entry.readers) &&
     Array.isArray(entry.writers) &&
+    (entry.files === undefined || Array.isArray(entry.files)) &&
     typeof entry.firstAt === 'number' &&
     typeof entry.lastAt === 'number'
   )

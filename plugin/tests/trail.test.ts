@@ -3,8 +3,9 @@
 import type { On } from 'claude-code'
 import { type Engine, expect, test } from 'claude-code/testing'
 import { MAX_ENTRIES } from '../hooks/rules'
+import { fromTemp } from '../hooks/system'
 import type { TrailEntry } from '../types'
-import { START, type World, bash, caller, close, done, edit, entry, read, show, spawn, swap, world, worktree } from './world'
+import { START, type World, bash, caller, close, done, edit, entry, plain, read, show, spawn, swap, world, worktree } from './world'
 
 const MAIN = '/lab/repo/main'
 const FEATURE = '/lab/repo/feature'
@@ -288,6 +289,95 @@ test("a subagent's command in another worktree lists it without moving the activ
 })
 
 // ---------------------------------------------------------------------------
+// Temporary folders, and files written outside git
+
+/** What the trail tells of each entry beyond who: the mark and the files, drives left out. */
+const marks = async (w: World) =>
+  Object.fromEntries((await entries(w)).map(it => [plain(it.path), [it.temporary === true, it.files?.map(plain)]]))
+
+test('a write in the temporary folder marks its entry and keeps its file, whether a tool or a command names it', async ($, on) => {
+  const w = await started($, on)
+  w.disk.add('/tmp/scratch')
+  w.session.cwd = MAIN
+  await edit($, '/tmp/scratch/a.md')
+  // A command run in a worktree, that names a file elsewhere.
+  w.effects.set('echo x > /tmp/scratch/b.csv', () => w.disk.add('/tmp/scratch/b.csv'))
+  w.disk.add('/tmp/scratch/a.md')
+  await bash($, w, 'echo x > /tmp/scratch/b.csv')
+
+  const by = await marks(w)
+  expect(by['/tmp/scratch']).toEqual([true, ['/tmp/scratch/b.csv', '/tmp/scratch/a.md']])
+  expect(by[MAIN]).toEqual([false, undefined])
+  expect((await done(w))[MAIN]).toBe('r')
+})
+
+test('the folder TEMP names is temporary too, as Windows names it', async ($, on) => {
+  const w = await started($, on)
+  w.disk.add('/home/me/AppData/Temp')
+  w.disk.add('/home/me/AppData/Temp/a.log')
+  await edit($, '/home/me/AppData/Temp/a.log')
+  expect((await marks(w))['/home/me/AppData/Temp']).toEqual([true, ['/home/me/AppData/Temp/a.log']])
+})
+
+test('a file a command names outside git counts only when the command created or changed it', async ($, on) => {
+  const w = await started($, on)
+  w.session.cwd = MAIN
+  for (const path of ['/etc', '/etc/kept.conf', '/etc/changed.conf']) w.disk.add(path)
+  await bash($, w, '[ -f /etc/kept.conf ] || cp a /etc/kept.conf')
+  expect((await marks(w))['/etc']).toBeUndefined()
+
+  w.effects.set('cp a /etc/kept.conf /etc/changed.conf; echo x > /etc/changed.conf', () => w.mtimes.set('/etc/changed.conf', 5))
+  await bash($, w, 'cp a /etc/kept.conf /etc/changed.conf; echo x > /etc/changed.conf')
+  expect((await marks(w))['/etc']).toEqual([false, ['/etc/changed.conf']])
+})
+
+test('a worktree git names by where the temporary folder really is counts as temporary', async ($, on) => {
+  const w = await started($, on)
+  w.disk.add('/home/me/AppData/Temp')
+  w.links.set('/home/me/AppData/Temp', '/data/temp')
+  worktree(w, '/data/temp/clone')
+  await edit($, '/data/temp/clone/a.ts')
+  expect((await marks(w))['/data/temp/clone']).toEqual([true, undefined])
+})
+
+test('Git Bash reads /tmp as the temporary folder of Windows', () => {
+  expect(fromTemp('/tmp/a/b.csv', 'C:/Users/me/Temp')).toBe('C:/Users/me/Temp/a/b.csv')
+  expect(fromTemp('/tmp', 'C:/Users/me/Temp')).toBe('C:/Users/me/Temp')
+  expect(fromTemp('/tmpx/a', 'C:/Users/me/Temp')).toBe('/tmpx/a')
+  expect(fromTemp('/tmp/a', undefined)).toBe('/tmp/a')
+})
+
+test('a worktree keeps no file, and is only marked when it is temporary', async ($, on) => {
+  const w = await started($, on)
+  worktree(w, '/tmp/clone')
+  await edit($, `${MAIN}/a.ts`)
+  await edit($, '/tmp/clone/a.ts')
+
+  const by = await marks(w)
+  expect(by[MAIN]).toEqual([false, undefined])
+  expect(by['/tmp/clone']).toEqual([true, undefined])
+})
+
+test('a folder outside git keeps the files written there, until they are gone or it is closed', { plugins: [caller] }, async ($, on) => {
+  const w = await started($, on)
+  w.disk.add('/home/me/notes')
+  w.disk.add('/home/me/notes/a.md')
+  w.disk.add('/home/me/notes/b.md')
+  await edit($, '/home/me/notes/a.md')
+  await edit($, '/home/me/notes/b.md')
+  await read($, '/home/me/notes/c.md')
+  expect((await marks(w))['/home/me/notes']).toEqual([false, ['/home/me/notes/b.md', '/home/me/notes/a.md']])
+
+  w.disk.delete('/home/me/notes/b.md')
+  await $.turn.complete({ turnId: 't-1', answer: '', durationMs: 1, isAborted: false, reason: 'answer' } as never)
+  expect((await marks(w))['/home/me/notes']).toEqual([false, ['/home/me/notes/a.md']])
+
+  const path = (await entries(w)).find(it => plain(it.path) === '/home/me/notes')!.path
+  await close($, path)
+  expect((await marks(w))['/home/me/notes']).toEqual([false, undefined])
+})
+
+// ---------------------------------------------------------------------------
 // The cap
 
 test('past 500 entries, the least recent leaves first, never the active one', { timeoutMs: 60_000 }, async ($, on) => {
@@ -379,7 +469,7 @@ test('a /clear starts another trail, and a resume brings the saved one back', as
   await swap($, w, 'session-2')
   expect(w.saves).toEqual(['trails'])
   expect(Object.keys(w.saved() ?? {})).toEqual(['session-1'])
-  expect(await w.trail()).toEqual({ session: 'session-2', entries: [entry('/tmp', 1_000_000, { repo: null, active: true })] })
+  expect(await w.trail()).toEqual({ session: 'session-2', entries: [{ ...entry('/tmp', 1_000_000, { repo: null, active: true }), temporary: true }] })
   await read($, `${FEATURE}/a.ts`)
 
   // Back to the first one: as it was saved, and where the session is now.
