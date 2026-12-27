@@ -10,7 +10,7 @@
 
 import type { EngineInterface } from 'claude-code'
 import { type Place, type Snapshot, parseStatus } from './rules'
-import { paths } from './system'
+import { isTemporary, paths } from './system'
 
 type $ = EngineInterface
 
@@ -51,8 +51,9 @@ export async function worktreeOf($: $, dir: string): Promise<Place | null> {
 /** The place `dir` belongs to: its git worktree, else the folder itself; null when it does not exist. */
 export async function placeOf($: $, dir: string): Promise<Place | null> {
   const worktree = await worktreeOf($, dir)
-  if (worktree !== null) return worktree
-  return (await $.fs.exists(dir).catch(() => false)) ? { path: dir, repo: null } : null
+  const place = worktree ?? ((await $.fs.exists(dir).catch(() => false)) ? { path: dir, repo: null } : null)
+  if (place === null) return null
+  return (await isTemporary($, place.path)) ? { ...place, temporary: true } : place
 }
 
 /**

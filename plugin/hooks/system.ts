@@ -53,3 +53,25 @@ export async function home($: $): Promise<string | undefined> {
   const found = home !== undefined && home !== '' ? home : profile
   return found === undefined || found === '' ? undefined : paths($).normalize(found)
 }
+
+/**
+ * Whether a path, as `normalize` gives it, is in the system's temporary
+ * folder: the one the environment names, and `/tmp` on Linux. Windows compares
+ * without case, and a folder named without a drive holds on any.
+ */
+export async function isTemporary($: $, path: string): Promise<boolean> {
+  const windows = onWindows($)
+  const named = await Promise.all([
+    $.env.get('TMPDIR').catch(() => undefined),
+    $.env.get('TEMP').catch(() => undefined),
+    $.env.get('TMP').catch(() => undefined),
+  ])
+  const { normalize } = paths($)
+  const fold = (it: string) => (windows ? it.toLowerCase() : it)
+  return [...named, windows ? undefined : '/tmp'].some(dir => {
+    if (dir === undefined || dir === '') return false
+    const root = fold(normalize(dir)).replace(/\/+$/, '')
+    const given = /^[a-z]:/.test(root) ? fold(path) : fold(path).replace(/^[a-z]:/, '')
+    return root !== '' && (given === root || given.startsWith(`${root}/`))
+  })
+}

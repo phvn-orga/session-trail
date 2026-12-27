@@ -19,7 +19,7 @@ export function samePath(engine: string | undefined, given: string): boolean {
   return engine !== undefined && plain(engine) === plain(given)
 }
 
-const plain = (path: string) => (ON_WINDOWS ? path.replace(/^[A-Za-z]:/, '').replaceAll('\\', '/') : path)
+export const plain = (path: string) => (ON_WINDOWS ? path.replace(/^[A-Za-z]:/, '').replaceAll('\\', '/') : path)
 
 /**
  * A git worktree's state as `git status` and `git diff` tell it: `HEAD`, the
@@ -88,7 +88,7 @@ export function world(on: On, store: Record<string, unknown> = {}): World {
     return next(e)
   })
   mock.store(on, store)
-  mock.env(on, { HOME: '/home/me' })
+  mock.env(on, { HOME: '/home/me', TMPDIR: '/tmp', TEMP: '/home/me/AppData/Temp' })
   const session = { id: 'session-1', cwd: '/tmp' }
   const disk = new Set<string>(['/tmp'])
   const repos = new Map<string, Repo>()

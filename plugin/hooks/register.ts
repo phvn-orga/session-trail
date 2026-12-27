@@ -280,7 +280,33 @@ async function bashWorks($: $, command: string, call: BashCall, readOnly: boolea
         : await wroteInWorktree($, call, dir, place, classifier, others)
     works.push({ ...place, kind: wrote ? 'write' : 'read' })
   }
-  return works
+  return readOnly ? works : withNamedFiles($, command, call, works)
+}
+
+/**
+ * `works` with the files the command names as written outside git, whichever
+ * folder it ran in: a folder it did not run in comes first, so that where it
+ * ran stays the latest.
+ */
+async function withNamedFiles($: $, command: string, call: BashCall, works: Work[]): Promise<Work[]> {
+  const named = new Map<string, { place: Place; files: string[] }>()
+  for (const path of commandWrites(command, call.cwd, call.home).paths) {
+    if ((await $.fs.stat(path).catch(() => undefined))?.kind !== 'file') continue
+    const place = await placeOf($, paths($).parent(path))
+    if (place === null || place.repo !== null) continue
+    const found = named.get(place.path) ?? { place, files: [] }
+    named.set(place.path, { place, files: [...found.files, path] })
+  }
+  const elsewhere = [...named.values()]
+    .filter(({ place }) => !works.some(work => work.path === place.path))
+    .map(({ place, files }): Work => ({ ...place, kind: 'write', files }))
+  return [
+    ...elsewhere,
+    ...works.map((work): Work => {
+      const found = named.get(work.path)
+      return found === undefined ? work : { ...work, kind: 'write', files: found.files }
+    }),
+  ]
 }
 
 async function wroteInWorktree(
@@ -326,7 +352,8 @@ function fileWork($: $, file: string, kind: Work['kind'], agentId: string | unde
     const sys = paths($)
     const path = resolveDir(sys.normalize(await cwd), sys.normalize(file))
     const place = path === undefined ? null : await placeOf($, sys.parent(path))
-    return place === null ? [] : [{ ...place, kind }]
+    if (place === null) return []
+    return [{ ...place, kind, ...(kind === 'write' && { files: [path as string] }) }]
   })
 }
 
@@ -384,7 +411,19 @@ function dropVanished($: $): void {
     const exists = (path: string) => $.fs.exists(path).catch(() => true)
     const here = await asked.then(cwd => exists(cwd), () => false)
     const kept = await Promise.all(entries.map(async entry => (entry.active && here) || (await exists(entry.path))))
-    return kept.every(Boolean) ? entries : entries.filter((_, i) => kept[i])
+    const left = await Promise.all(
+      entries
+        .filter((_, i) => kept[i])
+        .map(async entry => {
+          if (entry.files === undefined) return entry
+          const there = await Promise.all(entry.files.map(exists))
+          if (there.every(Boolean)) return entry
+          const { files, ...rest } = entry
+          const still = files.filter((_, i) => there[i])
+          return still.length === 0 ? rest : { ...rest, files: still }
+        }),
+    )
+    return left.length === entries.length && left.every((entry, i) => entry === entries[i]) ? entries : left
   }).then(() => flush($))
 }
 
@@ -514,6 +553,7 @@ const isEntry = (value: unknown): value is TrailEntry => {
     (entry.repo === null || typeof entry.repo === 'string') &&
     Array.isArray(entry.readers) &&
     Array.isArray(entry.writers) &&
+    (entry.files === undefined || Array.isArray(entry.files)) &&
     typeof entry.firstAt === 'number' &&
     typeof entry.lastAt === 'number'
   )

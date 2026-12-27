@@ -10,7 +10,9 @@ One entry per git worktree, or per folder outside git. Each entry holds:
 
 - the kinds of loop that read there and that wrote there: the main thread, a subagent, or an agent a workflow started;
 - when the session first came there and when it last did;
-- whether the session's directory is there now (true for at most one entry).
+- whether the session's directory is there now (true for at most one entry);
+- whether it is under the system's temporary folder;
+- outside git, the files written there: those a tool took or a command named, at most 100.
 
 Entries are listed most recent first, at most 500. Past that, the one least recently worked in leaves, never the active one. An entry whose folder no longer exists (a worktree removed, a folder deleted) leaves the trail at the next turn, and before `/session-trail` prints; the active one stays while the session's directory exists.
 
@@ -64,7 +66,7 @@ Only this mod writes its state. Follow changes with an `on('state.set', { plugin
 
 - Changes a background Bash call makes later, after the call returned, are not seen.
 - The PowerShell tool is not tracked.
-- A command that writes outside the folders it runs in is not seen: where a command runs is where it starts and where a `cd` or `git -C` takes it.
+- A command that writes outside the folders it runs in is seen only for a file it names outside git: where a command runs is where it starts and where a `cd` or `git -C` takes it.
 - A change made outside the session during a long Bash call (an editor, another session) is counted as that call's write, and so is a change by another Bash call of the session: git cannot tell who made it.
 - A branch switch counts as a write, since it moves `HEAD`.
 

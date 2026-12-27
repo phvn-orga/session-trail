@@ -38,6 +38,15 @@ export type TrailEntry = {
    * as soon as the directory moves there, read in or not.
    */
   active: boolean
+  /** The entry is under the system's temporary folder; absent otherwise. */
+  temporary?: true
+  /**
+   * Outside git only: the files written there since the session started or the
+   * entry was last closed, the last written first, at most `MAX_FILES`; absolute,
+   * as `path`. Those a tool took, or a command named: a command that writes
+   * without naming its files leaves none. Absent without any.
+   */
+  files?: string[]
 }
 
 /** The trail of one conversation. */
