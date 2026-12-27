@@ -3,6 +3,7 @@
 import type { On } from 'claude-code'
 import { type Engine, expect, test } from 'claude-code/testing'
 import { MAX_ENTRIES } from '../hooks/rules'
+import { fromTemp } from '../hooks/system'
 import type { TrailEntry } from '../types'
 import { START, type World, bash, caller, close, done, edit, entry, plain, read, show, spawn, swap, world, worktree } from './world'
 
@@ -316,6 +317,34 @@ test('the folder TEMP names is temporary too, as Windows names it', async ($, on
   w.disk.add('/home/me/AppData/Temp/a.log')
   await edit($, '/home/me/AppData/Temp/a.log')
   expect((await marks(w))['/home/me/AppData/Temp']).toEqual([true, ['/home/me/AppData/Temp/a.log']])
+})
+
+test('a file a command names outside git counts only when the command created or changed it', async ($, on) => {
+  const w = await started($, on)
+  w.session.cwd = MAIN
+  for (const path of ['/etc', '/etc/kept.conf', '/etc/changed.conf']) w.disk.add(path)
+  await bash($, w, '[ -f /etc/kept.conf ] || cp a /etc/kept.conf')
+  expect((await marks(w))['/etc']).toBeUndefined()
+
+  w.effects.set('cp a /etc/kept.conf /etc/changed.conf; echo x > /etc/changed.conf', () => w.mtimes.set('/etc/changed.conf', 5))
+  await bash($, w, 'cp a /etc/kept.conf /etc/changed.conf; echo x > /etc/changed.conf')
+  expect((await marks(w))['/etc']).toEqual([false, ['/etc/changed.conf']])
+})
+
+test('a worktree git names by where the temporary folder really is counts as temporary', async ($, on) => {
+  const w = await started($, on)
+  w.disk.add('/home/me/AppData/Temp')
+  w.links.set('/home/me/AppData/Temp', '/data/temp')
+  worktree(w, '/data/temp/clone')
+  await edit($, '/data/temp/clone/a.ts')
+  expect((await marks(w))['/data/temp/clone']).toEqual([true, undefined])
+})
+
+test('Git Bash reads /tmp as the temporary folder of Windows', () => {
+  expect(fromTemp('/tmp/a/b.csv', 'C:/Users/me/Temp')).toBe('C:/Users/me/Temp/a/b.csv')
+  expect(fromTemp('/tmp', 'C:/Users/me/Temp')).toBe('C:/Users/me/Temp')
+  expect(fromTemp('/tmpx/a', 'C:/Users/me/Temp')).toBe('/tmpx/a')
+  expect(fromTemp('/tmp/a', undefined)).toBe('/tmp/a')
 })
 
 test('a worktree keeps no file, and is only marked when it is temporary', async ($, on) => {

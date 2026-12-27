@@ -12,7 +12,7 @@ One entry per git worktree, or per folder outside git. Each entry holds:
 - when the session first came there and when it last did;
 - whether the session's directory is there now (true for at most one entry);
 - whether it is under the system's temporary folder;
-- outside git, the files written there: those a tool took or a command named, at most 100.
+- outside git, the files written there: those a tool wrote, and those a command named and created or changed, at most 100.
 
 Entries are listed most recent first, at most 500. Past that, the one least recently worked in leaves, never the active one. An entry whose folder no longer exists (a worktree removed, a folder deleted) leaves the trail at the next turn, and before `/session-trail` prints; the active one stays while the session's directory exists.
 
@@ -21,7 +21,7 @@ Entries are listed most recent first, at most 500. Past that, the one least rece
 A write is what changed, not what the command says.
 
 - **Bash in a git worktree:** git's view of the worktree (`HEAD`, tracked files' status and content) is taken before and after the call. Any difference is a write. A commit, a checkout or a reset is a write. A clone that is then installed or built stays a read, since untracked files do not count.
-- **Bash outside git:** a classifier of the command's text decides.
+- **Bash outside git:** a classifier of the command's text decides. A file it names is listed only when its date or size changed during the call.
 - **Edit, Write, NotebookEdit:** writes. A file one of them wrote while a Bash call ran is left out of that call's comparison.
 - **Read, LSP, Grep, Glob, and commands the engine holds read-only:** reads. No git state is taken for a read-only command.
 
