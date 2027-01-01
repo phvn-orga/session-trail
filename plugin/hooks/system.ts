@@ -55,14 +55,16 @@ export async function home($: $): Promise<string | undefined> {
 }
 
 /**
- * Whether a path, as `normalize` gives it, is in the system's temporary
- * folder: the one the environment names, and `/tmp` on Linux. Windows compares
- * without case, and a folder named without a drive holds on any.
+ * Whether a path, as `normalize` gives it, is in a temporary folder: the
+ * system's, as the environment names it, Claude Code's own when it is set
+ * apart, and `/tmp` on Linux. Windows compares without case, and a folder
+ * named without a drive holds on any.
  */
 export async function isTemporary($: $, path: string): Promise<boolean> {
   const windows = onWindows($)
   const named = await Promise.all([
     $.env.get('TMPDIR').catch(() => undefined),
+    $.env.get('CLAUDE_CODE_TMPDIR').catch(() => undefined),
     $.env.get('TEMP').catch(() => undefined),
     $.env.get('TMP').catch(() => undefined),
   ])

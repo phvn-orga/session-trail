@@ -91,7 +91,7 @@ export function world(on: On, store: Record<string, unknown> = {}): World {
     return next(e)
   })
   mock.store(on, store)
-  mock.env(on, { HOME: '/home/me', TMPDIR: '/tmp', TMP: '/tmp', TEMP: '/home/me/AppData/Temp' })
+  mock.env(on, { HOME: '/home/me', TMPDIR: '/tmp', CLAUDE_CODE_TMPDIR: '/var/tmp', TMP: '/tmp', TEMP: '/home/me/AppData/Temp' })
   const session = { id: 'session-1', cwd: '/tmp' }
   const disk = new Set<string>(['/tmp'])
   const mtimes = new Map<string, number>()

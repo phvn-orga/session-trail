@@ -319,6 +319,14 @@ test('the folder TEMP names is temporary too, as Windows names it', async ($, on
   expect((await marks(w))['/home/me/AppData/Temp']).toEqual([true, ['/home/me/AppData/Temp/a.log']])
 })
 
+test('the folder Claude Code is told to keep its temporary files in is temporary too', async ($, on) => {
+  const w = await started($, on)
+  w.disk.add('/var/tmp/claude-1000')
+  w.disk.add('/var/tmp/claude-1000/a.log')
+  await edit($, '/var/tmp/claude-1000/a.log')
+  expect((await marks(w))['/var/tmp/claude-1000']).toEqual([true, ['/var/tmp/claude-1000/a.log']])
+})
+
 test('a file a command names outside git counts only when the command created or changed it', async ($, on) => {
   const w = await started($, on)
   w.session.cwd = MAIN
