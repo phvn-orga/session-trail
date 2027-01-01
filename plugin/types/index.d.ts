@@ -38,7 +38,7 @@ export type TrailEntry = {
    * as soon as the directory moves there, read in or not.
    */
   active: boolean
-  /** The entry is under the system's temporary folder; absent otherwise. */
+  /** The entry is under the system's temporary folder, or Claude Code's own; absent otherwise. */
   temporary?: true
   /**
    * Outside git only: the files written there since the session started or the

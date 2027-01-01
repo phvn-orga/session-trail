@@ -1,6 +1,6 @@
 {
   "name": "session-trail",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Records where a session went: each worktree or folder it read in or wrote in, who did it, and when.",
   "license": "MIT",
   "types": "./types/index.d.ts"

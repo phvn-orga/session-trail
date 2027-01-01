@@ -319,6 +319,22 @@ test('the folder TEMP names is temporary too, as Windows names it', async ($, on
   expect((await marks(w))['/home/me/AppData/Temp']).toEqual([true, ['/home/me/AppData/Temp/a.log']])
 })
 
+test('in the folder CLAUDE_CODE_TMPDIR names, only what Claude Code keeps there is temporary', async ($, on) => {
+  const w = await started($, on)
+  for (const path of ['/data/claude-1000', '/data/claude-1000/a.log', '/data/claude', '/data/claude/b.log', '/data/notes', '/data/notes/plan.md', '/data/claude-notes', '/data/claude-notes/c.md']) w.disk.add(path)
+  await edit($, '/data/claude-1000/a.log')
+  await edit($, '/data/claude/b.log')
+  await edit($, '/data/notes/plan.md')
+  await edit($, '/data/claude-notes/c.md')
+  const by = await marks(w)
+  expect(Object.fromEntries(Object.entries(by).map(([path, [temporary]]) => [path, temporary]))).toMatchObject({
+    '/data/claude-1000': true,
+    '/data/claude': true,
+    '/data/notes': false,
+    '/data/claude-notes': false,
+  })
+})
+
 test('a file a command names outside git counts only when the command created or changed it', async ($, on) => {
   const w = await started($, on)
   w.session.cwd = MAIN

@@ -11,7 +11,7 @@ One entry per git worktree, or per folder outside git. Each entry holds:
 - the kinds of loop that read there and that wrote there: the main thread, a subagent, or an agent a workflow started;
 - when the session first came there and when it last did;
 - whether the session's directory is there now (true for at most one entry);
-- whether it is under the system's temporary folder;
+- whether it is under the system's temporary folder, or Claude Code's own in `CLAUDE_CODE_TMPDIR`;
 - outside git, the files written there: those a tool wrote, and those a command named and created or changed, at most 100.
 
 Entries are listed most recent first, at most 500. Past that, the one least recently worked in leaves, never the active one. An entry whose folder no longer exists (a worktree removed, a folder deleted) leaves the trail at the next turn, and before `/session-trail` prints; the active one stays while the session's directory exists.
