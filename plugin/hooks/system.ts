@@ -56,29 +56,37 @@ export async function home($: $): Promise<string | undefined> {
 
 /**
  * Whether a path, as `normalize` gives it, is in a temporary folder: the
- * system's, as the environment names it, Claude Code's own when it is set
- * apart, and `/tmp` on Linux. Windows compares without case, and a folder
- * named without a drive holds on any.
+ * system's, as the environment names it, `/tmp` on Linux, and the subfolder
+ * Claude Code keeps in `CLAUDE_CODE_TMPDIR`, which may hold work beside it.
+ * Windows compares without case, and a folder named without a drive holds on
+ * any.
  */
 export async function isTemporary($: $, path: string): Promise<boolean> {
   const windows = onWindows($)
   const named = await Promise.all([
     $.env.get('TMPDIR').catch(() => undefined),
-    $.env.get('CLAUDE_CODE_TMPDIR').catch(() => undefined),
     $.env.get('TEMP').catch(() => undefined),
     $.env.get('TMP').catch(() => undefined),
   ])
+  const own = await $.env.get('CLAUDE_CODE_TMPDIR').catch(() => undefined)
   const { normalize } = paths($)
   const fold = (it: string) => (windows ? it.toLowerCase() : it)
-  const holds = (dir: string) => {
+  /** What follows `dir` in the path, undefined outside it. */
+  const after = (dir: string) => {
     const root = fold(normalize(dir)).replace(/\/+$/, '')
     const given = /^[a-z]:/.test(root) ? fold(path) : fold(path).replace(/^[a-z]:/, '')
-    return root !== '' && (given === root || given.startsWith(`${root}/`))
+    return root !== '' && (given === root || given.startsWith(`${root}/`)) ? given.slice(root.length) : undefined
   }
+  const holds = (dir: string) => after(dir) !== undefined
+  const holdsOwn = (dir: string) => /^\/claude(-\d+)?(\/|$)/.test(after(dir) ?? '')
   const dirs = [...named, windows ? undefined : '/tmp'].filter(dir => dir !== undefined && dir !== '') as string[]
-  if (dirs.some(holds)) return true
+  if (dirs.some(holds) || (own && holdsOwn(own))) return true
   // git names a worktree by where it really is, the environment maybe by a link or a short name.
-  return (await Promise.all(dirs.map(dir => realPath($, dir)))).some(dir => dir !== undefined && holds(dir))
+  const isReally = async (dir: string, test: (dir: string) => boolean) => {
+    const real = await realPath($, dir)
+    return real !== undefined && test(real)
+  }
+  return (await Promise.all([...dirs.map(dir => isReally(dir, holds)), ...(own ? [isReally(own, holdsOwn)] : [])])).some(Boolean)
 }
 
 /** Where each temporary folder really is: it does not move while the session runs. */
